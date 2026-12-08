@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>忘却曲線ふくしゅう帳</title>
+<meta name="claude:search" content="TOMLで登録した問題を間隔をあけて復習する学習アプリ。答えを入力すると自動で正誤判定し、5つの復習パターンと3つの難易度を選べる。暗記カード、フラッシュカード、間隔反復。">
+<style>
+:root{--bg:#eef3f1;--panel:#fff;--ink:#15302b;--sub:#56706a;--line:#c5d5d0;--main:#0d6e5f;--on:#fff;--ng:#b3264a;color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0f1c19;--panel:#182a26;--ink:#e3f0ec;--sub:#9bb5ae;--line:#33504a;--main:#5fd0b8;--on:#08201b;--ng:#ff8da8;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#0f1c19;--panel:#182a26;--ink:#e3f0ec;--sub:#9bb5ae;--line:#33504a;--main:#5fd0b8;--on:#08201b;--ng:#ff8da8;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.7 system-ui,sans-serif}
+main{max-width:640px;margin:auto;padding:20px 16px}
+h1{font-size:1.5rem;margin:0 0 12px}h2{font-size:1.05rem;margin:24px 0 8px}
+select,input,textarea,button{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:8px 12px}
+select,input,textarea{width:100%}
+textarea{height:220px;font-family:monospace;font-size:14px}
+button{cursor:pointer;margin:8px 6px 0 0}
+button.p,button[aria-pressed="true"]{background:var(--main);color:var(--on);border-color:var(--main)}
+:focus-visible{outline:3px solid var(--main);outline-offset:2px}
+.s{color:var(--sub);font-size:.9rem}
+#q{font-size:1.4rem;white-space:pre-wrap}
+.ok{color:var(--main);font-weight:700}.ng{color:var(--ng);font-weight:700}
+svg{width:100%;height:56px}
+</style>
+</head>
+<body>
+<main>
+<h1>忘却曲線ふくしゅう帳</h1>
+
+<section id="home">
+<label for="pat">復習パターン</label>
+<select id="pat"></select>
+<svg id="line" viewBox="0 0 300 56" role="img" aria-label="復習日の間隔"></svg>
+<h2>挑戦モード</h2>
+<div id="modes"></div>
+<p class="s" id="desc"></p>
+<button class="p" id="start">挑戦する</button>
+<p id="msg" role="status"></p>
+<h2>学習データ（TOML）</h2>
+<textarea id="toml" spellcheck="false" aria-label="学習データ"></textarea>
+<button id="save">データを保存する</button>
+<button id="reset">進み具合を消す</button>
+<p class="s">answer は配列にすると、どれか1つで正解になります。hint は省略できます。データはこのブラウザ内に保存されます。</p>
+</section>
+
+<section id="quiz" hidden>
+<p class="s" id="count"></p>
+<p id="q"></p>
+<p class="s" id="hint"></p>
+<input id="ans" autocomplete="off" aria-label="答え" placeholder="答えを入力">
+<button class="p" id="go">判定する</button>
+<button id="quit">中断する</button>
+<p id="res" role="status"></p>
+</section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const P=[["① 短期集中型",[1,3,7]],["② 定期テスト型",[1,4,10,20]],["③ 標準型",[1,7,30]],["④ 難しい内容型",[0,2,7,21]],["⑤ 長期定着型",[1,7,30,90]]];
+const M={Recommend:"今日の復習分と未学習の問題を出題。大文字小文字、全角半角、空白の違いは許容します。",Lite:"最大5問。ヒントを表示し、記号やひらがな・カタカナの違いも許容します。",Hard:"全問をランダム出題。ヒントなしで、表記が完全一致すると正解です。"};
+const sample=`[[cards]]
+question = "忘却曲線を発表した心理学者は？"
+answer = ["エビングハウス", "Ebbinghaus"]
+hint = "ドイツの人"
+
+[[cards]]
+question = "間隔をあけて復習する学習法は？"
+answer = "分散学習"
+hint = "「分散」で始まる"
+
+[[cards]]
+question = "apple を日本語で"
+answer = ["りんご", "林檎"]
+`;
+const load=(k,d)=>{try{return localStorage.getItem(k)??d}catch{return d}};
+const store=(k,v)=>{try{localStorage.setItem(k,v);return true}catch{return false}};
+let prog={};try{prog=JSON.parse(load("rv-prog","{}"))||{}}catch{}
+let mode="Recommend",queue=[],i=0,score=0,answered=false;
+
+// このアプリで使うTOMLの範囲（[[cards]]、文字列、文字列の配列）を読む
+function parse(src){
+  const cards=[];let c=null,p=0;
+  const re={skip:/(?:\s|#[^\n]*)*/y,table:/\[\[\s*cards\s*\]\]/y,key:/(question|answer|hint)\s*=\s*/y,str:/"(?:[^"\\\n]|\\.)*"|'[^'\n]*'/y,open:/\[/y,close:/\]/y,comma:/,/y};
+  const eat=r=>{r.lastIndex=p;const m=r.exec(src);if(m)p=r.lastIndex;return m};
+  const fail=()=>{throw Error(src.slice(0,p).split("\n").length+"行目の書き方を確認してください。")};
+  const str=()=>{const m=eat(re.str);if(!m)fail();if(m[0][0]=="'")return m[0].slice(1,-1);try{return JSON.parse(m[0])}catch{fail()}};
+  for(;;){
+    eat(re.skip);if(p>=src.length)break;
+    if(eat(re.table)){cards.push(c={});continue}
+    const k=eat(re.key);if(!k||!c)fail();
+    if(eat(re.open)){
+      const a=[];
+      for(;;){eat(re.skip);if(eat(re.close))break;a.push(str());eat(re.skip);if(!eat(re.comma)){if(!eat(re.close))fail();break}}
+      c[k[1]]=a;
+    }else c[k[1]]=str();
+  }
+  if(!cards.length)throw Error("[[cards]] が1つもありません。");
+  return cards.map((x,n)=>{
+    const a=[].concat(x.answer??[]).filter(s=>s.trim());
+    if(typeof x.question!="string"||!a.length)throw Error(`${n+1}問目に question と answer が必要です。`);
+    return{q:x.question,a,h:[].concat(x.hint??"").join(" "),id:JSON.stringify([x.question,a])};
+  });
+}
+function norm(s){
+  if(mode=="Hard")return s.normalize("NFC").trim();
+  s=s.normalize("NFKC").toLowerCase().replace(/\s+/g,"");
+  if(mode=="Lite")s=s.replace(/[ァ-ヶ]/g,c=>String.fromCharCode(c.charCodeAt(0)-96)).replace(/[、。,.!?・'"「」-]/g,"");
+  return s;
+}
+const day=n=>{const d=new Date();d.setHours(0,0,0,0);d.setDate(d.getDate()+n);return d.getTime()};
+function record(card,ok){
+  const key=$("pat").value+card.id,days=P[$("pat").value][1],r=prog[key];
+  const after=n=>n?day(n):Date.now()+6*36e5;
+  if(!r)prog[key]={step:0,due:ok?after(days[0]):Date.now()};
+  else if(Date.now()>=r.due){
+    if(ok){r.step++;r.due=r.step<days.length?after(days[r.step]-days[r.step-1]):null;if(r.due===null)r.due=8e15}
+    else r.due=day(1);
+  }else if(!ok)r.due=Math.min(r.due,day(1));
+  if(!store("rv-prog",JSON.stringify(prog)))$("count").textContent="進み具合を保存できませんでした";
+}
+function draw(){
+  const d=P[$("pat").value][1],max=d.at(-1);
+  $("line").innerHTML=`<path d="M8 20H292" stroke="var(--line)" stroke-width="2"/>`+[0,...d].map((v,n)=>{const x=8+284*Math.sqrt(v/max)+(n&&!v?10:0);return`<circle cx="${x}" cy="20" r="5" fill="var(--main)"/><text x="${x}" y="${n%2?48:40}" font-size="10" text-anchor="middle" fill="var(--sub)">${n?(v?v+"日":"当夜"):"学習"}</text>`}).join("");
+}
+function modes(){
+  $("modes").innerHTML="";
+  for(const m in M){const b=document.createElement("button");b.textContent=m;b.setAttribute("aria-pressed",m==mode);b.onclick=()=>{mode=m;modes()};$("modes").append(b)}
+  $("desc").textContent=M[mode];
+}
+function show(){
+  answered=false;const c=queue[i];
+  $("count").textContent=`${mode}　${i+1} / ${queue.length}問`;
+  $("q").textContent=c.q;
+  $("hint").textContent=mode=="Lite"&&c.h?"ヒント: "+c.h:"";
+  $("ans").value="";$("ans").readOnly=false;$("res").textContent="";$("go").textContent="判定する";$("ans").focus();
+}
+function home(text){$("quiz").hidden=true;$("home").hidden=false;$("msg").textContent=text}
+function go(){
+  if(answered){++i<queue.length?show():home(`結果: ${queue.length}問中 ${score}問正解`);return}
+  const v=$("ans").value;if(!v.trim())return;
+  const c=queue[i],ok=c.a.some(a=>norm(a)==norm(v));
+  answered=true;score+=ok;record(c,ok);
+  $("res").className=ok?"ok":"ng";
+  $("res").textContent=ok?"正解":"不正解。答え: "+c.a.join(" / ");
+  $("ans").readOnly=true;$("go").textContent=i+1<queue.length?"次の問題へ":"結果を見る";
+}
+$("start").onclick=()=>{
+  let cards;try{cards=parse($("toml").value)}catch(e){return home(e.message)}
+  const due=c=>{const r=prog[$("pat").value+c.id];return!r||Date.now()>=r.due};
+  queue=mode=="Hard"?cards:cards.filter(due);
+  if(mode=="Lite")queue=(queue.length?queue:cards);
+  queue=queue.map(c=>[Math.random(),c]).sort((a,b)=>a[0]-b[0]).map(x=>x[1]);
+  if(mode=="Lite")queue=queue.slice(0,5);
+  if(!queue.length)return home("今日の復習はありません。練習するなら Lite か Hard を選んでください。");
+  i=score=0;$("home").hidden=true;$("quiz").hidden=false;show();
+};
+$("go").onclick=go;
+$("ans").onkeydown=e=>{if(e.key=="Enter"&&!e.isComposing&&e.keyCode!=229){e.preventDefault();go()}};
+$("quit").onclick=()=>home("中断しました。");
+$("save").onclick=()=>{try{const n=parse($("toml").value).length;$("msg").textContent=store("rv-toml",$("toml").value)?`${n}問を保存しました。`:"保存できませんでした。データは別の場所にも控えてください。"}catch(e){$("msg").textContent=e.message}$("msg").scrollIntoView({block:"center"})};
+let armed=false;
+$("reset").onclick=()=>{if(!armed){armed=true;$("reset").textContent="もう一度押すと消えます";return}armed=false;prog={};store("rv-prog","{}");$("reset").textContent="進み具合を消す";$("msg").textContent="進み具合を消しました。"};
+P.forEach((p,n)=>$("pat").add(new Option(`${p[0]}（${p[1].map(d=>d?d+"日後":"当日夜").join("、")}）`,n)));
+$("pat").value=load("rv-pat","2");if(!P[$("pat").value])$("pat").value="2";
+$("pat").onchange=()=>{store("rv-pat",$("pat").value);draw()};
+$("toml").value=load("rv-toml",sample);
+draw();modes();
+</script>
+</body>
+</html>
